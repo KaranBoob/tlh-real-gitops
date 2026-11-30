@@ -6,5 +6,6 @@ resources:
   - configmap.yaml
 images:
   - name: demo-be-api
-    newName: nginxinc/nginx-unprivileged
-    newTag: "1.27-alpine"
+    newName: ghcr.io/karanboob/demo-be-api
+    newTag: "dev-8b37f38"
+    digest: "sha256:a6e0f832e489e8c3d85aacc1706d24bcf859f7b70793e7a830027e7cd1fa0f8c"
