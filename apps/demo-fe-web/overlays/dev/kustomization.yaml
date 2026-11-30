@@ -5,5 +5,6 @@ resources:
   - ../../base
 images:
   - name: demo-fe-web
-    newName: nginxinc/nginx-unprivileged
-    newTag: "1.27-alpine"
+    newName: ghcr.io/karanboob/demo-fe-web
+    newTag: "dev-2fe772f"
+    digest: "sha256:2cf2b84a298a078f7798792640123bfbcb8550c30ef0c8e48486a04d36c02c8c"
