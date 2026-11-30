@@ -1,0 +1,31 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: telehealth-apps
+  namespace: argocd
+spec:
+  description: Real-Lab Application workloads (restricted to dev/staging/prod, no cluster-scoped resources)
+  sourceRepos:
+    - 'git@github.com:KaranBoob/tlh-real-gitops.git'
+    - 'https://github.com/KaranBoob/tlh-real-gitops.git'
+  destinations:
+    - namespace: 'dev'
+      server: https://kubernetes.default.svc
+    - namespace: 'staging'
+      server: https://kubernetes.default.svc
+    - namespace: 'prod'
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: 'apps'
+      kind: 'Deployment'
+    - group: ''
+      kind: 'Service'
+    - group: ''
+      kind: 'ConfigMap'
+    - group: 'policy'
+      kind: 'PodDisruptionBudget'
+    - group: 'networking.k8s.io'
+      kind: 'Ingress'
+    - group: 'networking.k8s.io'
+      kind: 'NetworkPolicy'

@@ -1,0 +1,221 @@
+# ==============================================================================
+# Unified Reusable Build & GitOps Deploy Workflow (Modeled after Telehealth GitOps 2.0)
+# ==============================================================================
+# รองรับทั้ง 2 โหมดในไฟล์เดียว:
+#   - artifact: promote (Backend)  -> Build ครั้งเดียวบน dev แล้วย้าย @sha256 เดิมไป staging -> prod
+#   - artifact: rebuild (Frontend) -> Rebuild ใหม่ด้วย build-args ของแต่ละ env (staging ใช้ -rc.<sha7>, prod ใช้ :vX.Y.Z)
+# ทุกการแก้ GitOps manifest ส่งผ่าน Auto-PR (ห้าม push ตรงเข้า main!)
+
+name: Unified GitOps Deploy (BE Promote + FE Rebuild)
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        required: true
+        type: string
+      artifact:
+        required: false
+        type: string
+        default: promote
+      runner_label:
+        required: false
+        type: string
+        default: ubuntu-latest
+      version:
+        required: false
+        type: string
+        default: ""
+      dev_build_args:
+        required: false
+        type: string
+        default: ""
+      staging_build_args:
+        required: false
+        type: string
+        default: ""
+      prod_build_args:
+        required: false
+        type: string
+        default: ""
+    secrets:
+      GITOPS_TOKEN:
+        required: true
+
+jobs:
+  build-scan-and-pr:
+    runs-on: ${{ inputs.runner_label }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Determine Target Environment & Tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA7="${GITHUB_SHA::7}"
+          OWNER_LOWER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER_LOWER}/${{ inputs.service_name }}"
+          ENV_NAME=""
+          TAG=""
+          BUILD_ARGS=""
+          NEED_BUILD="true"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            ENV_NAME="pr-check"
+            TAG="pr-${SHA7}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            ENV_NAME="prod"
+            TAG="${{ inputs.version }}"
+            BUILD_ARGS="${{ inputs.prod_build_args }}"
+            if [[ "${{ inputs.artifact }}" == "promote" ]]; then
+              NEED_BUILD="false"
+            fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ENV_NAME="staging"
+            VER="${GITHUB_REF#refs/tags/}"
+            BUILD_ARGS="${{ inputs.staging_build_args }}"
+            if [[ "${{ inputs.artifact }}" == "promote" ]]; then
+              TAG="${VER}"
+            else
+              TAG="${VER}-rc.${SHA7}"
+            fi
+          elif [[ "${GITHUB_REF}" == "refs/heads/develop" ]]; then
+            ENV_NAME="dev"
+            TAG="dev-${SHA7}"
+            BUILD_ARGS="${{ inputs.dev_build_args }}"
+          else
+            ENV_NAME="main-verify"
+            TAG="main-${SHA7}"
+          fi
+
+          echo "env=${ENV_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "need_build=${NEED_BUILD}" >> "$GITHUB_OUTPUT"
+          {
+            echo "build_args<<EOF"
+            echo "${BUILD_ARGS}"
+            echo "APP_VERSION=${TAG}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "🎯 Target env=${ENV_NAME} | artifact=${{ inputs.artifact }} | tag=${TAG} | need_build=${NEED_BUILD}"
+
+      - name: Checkout App Repo
+        uses: actions/checkout@v4
+
+      - name: Login to GHCR
+        if: steps.meta.outputs.env != 'pr-check'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Local Image (for Trivy Scan before Push)
+        if: steps.meta.outputs.need_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          build-args: ${{ steps.meta.outputs.build_args }}
+
+      - name: Trivy CRITICAL Vulnerability Gate
+        if: steps.meta.outputs.need_build == 'true'
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - name: Generate CycloneDX SBOM
+        if: steps.meta.outputs.need_build == 'true'
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          format: cyclonedx
+          output: sbom.cdx.json
+
+      - name: Upload SBOM Artifact
+        if: steps.meta.outputs.need_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ inputs.service_name }}-${{ steps.meta.outputs.tag }}
+          path: sbom.cdx.json
+          retention-days: 14
+
+      - name: Push Image to GHCR & Capture Immutable @sha256 Digest
+        id: push
+        if: steps.meta.outputs.need_build == 'true' && (steps.meta.outputs.env == 'dev' || steps.meta.outputs.env == 'staging' || steps.meta.outputs.env == 'prod')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          build-args: ${{ steps.meta.outputs.build_args }}
+
+      - name: Resolve Existing Digest for Promote Mode (Prod)
+        id: resolve
+        if: steps.meta.outputs.need_build == 'false' && steps.meta.outputs.env == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG="${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
+          DIGEST=$(docker buildx imagetools inspect "$IMG" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "♻️ Promoting immutable image without rebuild: ${IMG}@${DIGEST}"
+
+      - name: Checkout GitOps Repo
+        if: steps.meta.outputs.env == 'dev' || steps.meta.outputs.env == 'staging' || steps.meta.outputs.env == 'prod'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/tlh-real-gitops
+          token: ${{ secrets.GITOPS_TOKEN }}
+          path: gitops
+
+      - name: Pin Image Digest in GitOps Overlay
+        if: steps.meta.outputs.env == 'dev' || steps.meta.outputs.env == 'staging' || steps.meta.outputs.env == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIGEST="${{ steps.push.outputs.digest || steps.resolve.outputs.digest }}"
+          ENV_DIR="gitops/apps/${{ inputs.service_name }}/overlays/${{ steps.meta.outputs.env }}"
+          IMG_NAME="${{ steps.meta.outputs.image }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+
+          # Update images block cleanly with pinned @sha256 digest (no yq dependency!)
+          python3 - "${ENV_DIR}/kustomization.yaml" "${{ inputs.service_name }}" "${IMG_NAME}" "${TAG}" "${DIGEST}" <<'PY'
+          import sys, re
+          fpath, svc, img, tag, digest = sys.argv[1:]
+          txt = open(fpath).read()
+          block = f"images:\n  - name: {svc}\n    newName: {img}\n    newTag: \"{tag}\"\n    digest: \"{digest}\"\n"
+          if re.search(r"^images:\n(?:\s+.*\n)*", txt, re.M):
+              txt = re.sub(r"^images:\n(?:\s+.*\n)*", block, txt, flags=re.M)
+          else:
+              txt = txt.rstrip() + "\n" + block
+          open(fpath, "w").write(txt)
+          PY
+
+          echo "📝 Updated ${ENV_DIR}/kustomization.yaml:"
+          cat "${ENV_DIR}/kustomization.yaml"
+
+      - name: Open Auto-PR to GitOps Repo (No Direct Push to main!)
+        if: steps.meta.outputs.env == 'dev' || steps.meta.outputs.env == 'staging' || steps.meta.outputs.env == 'prod'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          path: gitops
+          token: ${{ secrets.GITOPS_TOKEN }}
+          branch: deploy/${{ inputs.service_name }}-${{ steps.meta.outputs.env }}
+          delete-branch: true
+          commit-message: "deploy(${{ inputs.service_name }}): bump ${{ steps.meta.outputs.env }} to ${{ steps.meta.outputs.tag }}"
+          title: "deploy(${{ inputs.service_name }}): ${{ steps.meta.outputs.env }} -> ${{ steps.meta.outputs.tag }}"
+          body: |
+            ### Automated GitOps Deployment PR
+            - **Service:** `${{ inputs.service_name }}`
+            - **Artifact Mode:** `${{ inputs.artifact }}`
+            - **Environment:** `${{ steps.meta.outputs.env }}`
+            - **Image:** `${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}@${{ steps.push.outputs.digest || steps.resolve.outputs.digest }}`
+            - **Source Commit:** `${{ github.sha }}`

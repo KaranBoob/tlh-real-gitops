@@ -1,0 +1,5 @@
+# Separation of Duties (CODEOWNERS)
+/clusters/                      @KaranBoob
+/projects/                      @KaranBoob
+/apps/*/overlays/prod/          @KaranBoob
+/.github/                       @KaranBoob

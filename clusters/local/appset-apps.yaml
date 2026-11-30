@@ -1,0 +1,43 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: tlh-real-appset
+  namespace: argocd
+spec:
+  goTemplate: true
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - matrix:
+        generators:
+          - list:
+              elements:
+                - app: demo-be-api
+                - app: demo-fe-web
+          - list:
+              elements:
+                - env: dev
+                - env: staging
+                - env: prod
+  template:
+    metadata:
+      name: '{{.app}}-{{.env}}'
+      namespace: argocd
+      labels:
+        app.kubernetes.io/part-of: tlh-real-lab
+        env: '{{.env}}'
+    spec:
+      project: telehealth-apps
+      source:
+        repoURL: git@github.com:KaranBoob/tlh-real-gitops.git
+        targetRevision: main
+        path: 'apps/{{.app}}/overlays/{{.env}}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: '{{.env}}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
