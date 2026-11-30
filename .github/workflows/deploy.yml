@@ -156,6 +156,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
           build-args: ${{ steps.meta.outputs.build_args }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
       - name: Resolve Existing Digest for Promote Mode (Prod)
         id: resolve
@@ -186,18 +188,17 @@ jobs:
           IMG_NAME="${{ steps.meta.outputs.image }}"
           TAG="${{ steps.meta.outputs.tag }}"
 
-          # Update images block cleanly with pinned @sha256 digest (no yq dependency!)
-          python3 - "${ENV_DIR}/kustomization.yaml" "${{ inputs.service_name }}" "${IMG_NAME}" "${TAG}" "${DIGEST}" <<'PY'
-          import sys, re
-          fpath, svc, img, tag, digest = sys.argv[1:]
-          txt = open(fpath).read()
-          block = f"images:\n  - name: {svc}\n    newName: {img}\n    newTag: \"{tag}\"\n    digest: \"{digest}\"\n"
-          if re.search(r"^images:\n(?:\s+.*\n)*", txt, re.M):
-              txt = re.sub(r"^images:\n(?:\s+.*\n)*", block, txt, flags=re.M)
-          else:
-              txt = txt.rstrip() + "\n" + block
-          open(fpath, "w").write(txt)
-          PY
+          # Update images block cleanly with pinned @sha256 digest (portable POSIX awk, no python3 dependency)
+          KUST_FILE="${ENV_DIR}/kustomization.yaml"
+          awk '/^images:/{exit} {print}' "${KUST_FILE}" > "${KUST_FILE}.tmp"
+          cat <<EOF >> "${KUST_FILE}.tmp"
+          images:
+            - name: ${{ inputs.service_name }}
+              newName: ${IMG_NAME}
+              newTag: "${TAG}"
+              digest: "${DIGEST}"
+          EOF
+          mv "${KUST_FILE}.tmp" "${KUST_FILE}"
 
           echo "📝 Updated ${ENV_DIR}/kustomization.yaml:"
           cat "${ENV_DIR}/kustomization.yaml"

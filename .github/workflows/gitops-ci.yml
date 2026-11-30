@@ -21,7 +21,7 @@ jobs:
 
       - name: Render Kustomize & Kubeconform Strict Schema Check
         run: |
-          curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar -xz -C /usr/local/bin kubeconform
+          curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | sudo tar -xz -C /usr/local/bin kubeconform
           for dir in apps/*/overlays/*; do
             echo "=== Validating ${dir} ==="
             kubectl kustomize "${dir}" | kubeconform -strict -ignore-missing-schemas -summary -
