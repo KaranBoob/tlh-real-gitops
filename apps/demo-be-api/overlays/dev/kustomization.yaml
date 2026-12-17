@@ -4,7 +4,5 @@ namespace: dev
 resources:
   - ../../base
   - configmap.yaml
-images:
-  - name: demo-be-api
-    newName: nginxinc/nginx-unprivileged
-    newTag: "1.27-alpine"
+patches:
+  - path: deployment-patch.yaml

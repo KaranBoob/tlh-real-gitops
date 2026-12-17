@@ -7,7 +7,5 @@ resources:
 replicas:
   - name: demo-be-api
     count: 2
-images:
-  - name: demo-be-api
-    newName: nginxinc/nginx-unprivileged
-    newTag: "1.27-alpine"
+patches:
+  - path: deployment-patch.yaml

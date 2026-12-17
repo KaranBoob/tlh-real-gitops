@@ -1,0 +1,967 @@
+# Optimized reusable build -> deploy pipeline for telehealth services (backend + frontend).
+#
+# Drop-in replacement for telehealth-thailand/gitops/.github/workflows/deploy.yml.
+# Preserves all inputs, branch/tag/promote/rebuild semantics, and guards while fixing:
+#   1. Single-job execution (1 ARC pod instead of 4 -> eliminates 3x cold-start & dind overhead)
+#   2. Persistent remote BuildKit support (tcp://buildkitd.buildkit.svc.cluster.local:1234)
+#   3. Fixed :cache-none bug (PR / parked main read :cache-dev instead of non-existent :cache-none)
+#   4. Safe cache export (local-only with persistent BuildKit, or zstd mode=min to avoid 13.2 GiB OOM)
+#   5. Shallow/sparse/blobless checkouts (no fetch-depth: 0 on PR/dev; sparse gitops clone in $RUNNER_TEMP)
+#   6. Untagged GHCR cleanup moved AFTER gitops push & Teams notify (never blocks deployment)
+#   7. Rapid dev pushes auto-cancel superseded in-flight builds (configurable)
+
+name: build -> deploy (optimized)
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        required: true
+        type: string
+        description: "gitops directory name — must match apps/<service_name>/"
+      image_name:
+        required: false
+        type: string
+        default: ""
+        description: "GHCR image name. Defaults to the repository name."
+      artifact:
+        required: false
+        type: string
+        default: "auto"
+        description: >-
+          auto (default) derives it: staging and production build args identical -> promote,
+          otherwise rebuild. Set promote|rebuild only to override that.
+      dockerfile:
+        required: false
+        type: string
+        default: "Dockerfile"
+      dev_branch:
+        required: false
+        type: string
+        default: "develop"
+        description: "Branch that deploys to dev. Set to main for repos with no develop yet."
+      trunk_branch:
+        required: false
+        type: string
+        default: "main"
+        description: "Branch releases are tagged from. Tags must be reachable from it."
+      version:
+        required: false
+        type: string
+        default: ""
+        description: "Version to promote to production (workflow_dispatch only)"
+      build_args:
+        required: false
+        type: string
+        default: ""
+      dev_build_args:
+        required: false
+        type: string
+        default: ""
+      staging_build_args:
+        required: false
+        type: string
+        default: ""
+      prod_build_args:
+        required: false
+        type: string
+        default: ""
+      strict_build_args:
+        required: false
+        type: boolean
+        default: false
+        description: "Fail when a build arg has no matching ARG in the Dockerfile. Warns when false."
+      allow_rollback:
+        required: false
+        type: boolean
+        default: false
+        description: >-
+          Permit a production version older than the one production runs. Deliberate
+          rollbacks are legitimate; doing one by accident is not, so it must be asked for.
+      break_glass_reason:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Ship a version that never ran on staging. Requires a written reason (>= 20
+          characters), which is put in the run summary and the Teams card.
+      cache_from:
+        required: false
+        type: string
+        default: ""
+      cache_to:
+        required: false
+        type: string
+        default: ""
+      # ── Optimization inputs (all optional, backward-compatible defaults) ────
+      buildkit_endpoint:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Optional remote BuildKit endpoint (e.g. tcp://buildkitd.buildkit.svc.cluster.local:1234).
+          When empty, uses local docker-container driver with safe parallelism.
+      cache_mode:
+        required: false
+        type: string
+        default: "auto"
+        description: >-
+          auto (local-only when buildkit_endpoint is set, registry otherwise) |
+          local-only | registry | hybrid | none
+      runner_label:
+        required: false
+        type: string
+        default: "arc-runner-set"
+        description: "Runner scale-set label (e.g. arc-runner-set or arc-runner-light)"
+      platforms:
+        required: false
+        type: string
+        default: "linux/amd64"
+        description: "Target build platforms"
+      cancel_dev_in_progress:
+        required: false
+        type: boolean
+        default: true
+        description: "Cancel older in-flight builds on rapid pushes to dev_branch"
+      test_target:
+        required: false
+        type: string
+        default: ""
+        description: "Optional Dockerfile multi-stage target (e.g. 'test') executed in BuildKit sharing dependency cache before final image build."
+      test_command:
+        required: false
+        type: string
+        default: ""
+        description: "Optional shell test command run on the runner before Docker build (bounded by node_max_old_space_size)."
+      node_max_old_space_size:
+        required: false
+        type: string
+        default: "2048"
+        description: "Max Node.js heap in MB when running test_command to protect ARC runner memory."
+      gitops_repo:
+        required: false
+        type: string
+        default: "gitops"
+        description: "Target GitOps repository name under repository_owner."
+    secrets:
+      GITOPS_PAT:
+        required: false
+      GITOPS_APP_ID:
+        required: false
+      GITOPS_APP_PRIVATE_KEY:
+        required: false
+      GHCR_TOKEN:
+        required: false
+      TEAMS_WEBHOOK_URL:
+        required: false
+      NODE_AUTH_TOKEN:
+        required: false
+
+# No `permissions:` block so caller workflow permissions are never exceeded.
+
+concurrency:
+  group: deploy-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+        (inputs.cancel_dev_in_progress &&
+         github.event_name == 'push' &&
+         github.ref == format('refs/heads/{0}', inputs.dev_branch)) }}
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  pipeline:
+    name: 🚀 Build, Push & Deploy
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 30
+    steps:
+      # ── 1. Pre-flight plan BEFORE any git checkout ──────────────────────────
+      - name: 🧭 Resolve plan
+        id: plan
+        env:
+          IMAGE_NAME: ${{ inputs.image_name || github.event.repository.name }}
+          DEV_BRANCH: ${{ inputs.dev_branch }}
+          TRUNK_BRANCH: ${{ inputs.trunk_branch }}
+          ARTIFACT: ${{ inputs.artifact }}
+          VERSION: ${{ inputs.version }}
+          STAGING_ARGS: ${{ inputs.staging_build_args }}
+          PROD_ARGS: ${{ inputs.prod_build_args }}
+          CACHE_MODE: ${{ inputs.cache_mode }}
+          BUILDKIT_ENDPOINT: ${{ inputs.buildkit_endpoint }}
+        run: |
+          set -euo pipefail
+          start_epoch="$(date +%s)"
+          base="$(printf '%s/%s' "$REGISTRY" "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          sha7="${GITHUB_SHA:0:7}"
+
+          case "$ARTIFACT" in
+            auto|promote|rebuild) ;;
+            *) echo "::error::artifact must be 'auto', 'promote' or 'rebuild', got '$ARTIFACT'"; exit 1 ;;
+          esac
+
+          case "$CACHE_MODE" in
+            auto|local-only|registry|hybrid|none) ;;
+            *) echo "::error::cache_mode must be auto|local-only|registry|hybrid|none, got '$CACHE_MODE'"; exit 1 ;;
+          esac
+
+          norm() { printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | sed 's/[[:space:]]*$//' | sort; }
+          if [ "$(norm "$STAGING_ARGS")" = "$(norm "$PROD_ARGS")" ]; then
+            same_artifact=true
+          else
+            same_artifact=false
+          fi
+
+          if [ "$ARTIFACT" = "auto" ]; then
+            [ "$same_artifact" = true ] && ARTIFACT=promote || ARTIFACT=rebuild
+            echo "artifact mode: $ARTIFACT (derived)"
+          elif [ "$ARTIFACT" = "promote" ] && [ "$same_artifact" = false ]; then
+            echo "::error::artifact is 'promote' but staging_build_args and prod_build_args differ — use 'rebuild' (or 'auto')."
+            exit 1
+          else
+            echo "artifact mode: $ARTIFACT (explicit)"
+          fi
+
+          action=skip; environment=none; image=""; source_image=""; version=""; push=false
+
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            action=verify; image="${base}:pr-${sha7}"
+
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            [ -n "$VERSION" ] || { echo "::error::production deploy needs a version input"; exit 1; }
+            action=release; environment=prod; version="$VERSION"
+            source_image="${base}:${VERSION}"
+            image="${base}:${VERSION}"
+            push=true
+
+          elif [ "${GITHUB_REF}" != "${GITHUB_REF#refs/tags/v}" ]; then
+            version="${GITHUB_REF#refs/tags/}"
+            action=release; environment=staging
+            source_image="${base}:${sha7}"
+            if [ "$ARTIFACT" = "promote" ]; then
+              image="${base}:${version}"
+            else
+              image="${base}:${version}-rc.${sha7}"
+            fi
+            push=true
+
+          elif [ "${GITHUB_REF}" = "refs/heads/${DEV_BRANCH}" ]; then
+            action=build; environment=dev; image="${base}:${sha7}"; push=true
+
+          elif [ "${GITHUB_REF}" = "refs/heads/${TRUNK_BRANCH}" ]; then
+            action=build; environment=none; image="${base}:${sha7}"; push=true
+          fi
+
+          # Determine whether source blobs are actually needed right now.
+          # On a promote release, only git commit ancestry is checked — no build runs unless fallback triggers.
+          needs_build=false
+          if [ "$action" = "verify" ] || [ "$action" = "build" ] || { [ "$action" = "release" ] && [ "$ARTIFACT" = "rebuild" ]; }; then
+            needs_build=true
+          fi
+
+          effective_cache="$CACHE_MODE"
+          if [ "$effective_cache" = "auto" ]; then
+            if [ -n "$BUILDKIT_ENDPOINT" ]; then
+              effective_cache="local-only"
+            else
+              effective_cache="registry"
+            fi
+          fi
+
+          {
+            echo "action=$action"
+            echo "environment=$environment"
+            echo "image=$image"
+            echo "source_image=$source_image"
+            echo "version=$version"
+            echo "push=$push"
+            echo "artifact=$ARTIFACT"
+            echo "sha7=$sha7"
+            echo "needs_build=$needs_build"
+            echo "cache_mode=$effective_cache"
+            echo "start_epoch=$start_epoch"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "### 🧭 $action -> ${environment}" >> "$GITHUB_STEP_SUMMARY"
+          echo "| image | \`${image:-none}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| artifact | \`${ARTIFACT}\` | cache_mode | \`${effective_cache}\` |" >> "$GITHUB_STEP_SUMMARY"
+
+      # ── 1b. Dual-Support GitOps Auth (GitHub App 1h token -> GITOPS_PAT fallback) ─
+      - name: 🔑 Detect auth mode
+        id: auth_detect
+        if: steps.plan.outputs.action != 'skip'
+        env:
+          HAS_APP_ID: ${{ secrets.GITOPS_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.GITOPS_APP_PRIVATE_KEY != '' }}
+          HAS_PAT: ${{ secrets.GITOPS_PAT != '' }}
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_APP_ID" = "true" ] && [ "$HAS_APP_KEY" = "true" ]; then
+            use_app="true"
+            gitops_auth="github-app-1h"
+          else
+            use_app="false"
+            gitops_auth="gitops-pat"
+            if [ "$ENVIRONMENT" != "none" ] && [ "$HAS_PAT" != "true" ]; then
+              echo "::error::Missing GitOps credentials: provide either GITOPS_APP_ID + GITOPS_APP_PRIVATE_KEY or GITOPS_PAT"
+              exit 1
+            fi
+          fi
+          {
+            echo "use_app=$use_app"
+            echo "gitops_auth=$gitops_auth"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 🔐 Mint GitHub App token (gitops)
+        id: app_token
+        if: >-
+          steps.plan.outputs.action != 'skip'
+          && steps.plan.outputs.environment != 'none'
+          && steps.auth_detect.outputs.use_app == 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.gitops_repo }}
+
+      # ── 2. Smart Checkout (shallow for builds; sparse for promote ancestry checks) ─
+      - name: 📥 Checkout source (build)
+        if: steps.plan.outputs.action != 'skip' && steps.plan.outputs.needs_build == 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ (steps.plan.outputs.environment == 'staging' || steps.plan.outputs.environment == 'prod') && 0 || 1 }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
+
+      # For promote releases, avoid downloading source file blobs unless fallback build is needed.
+      - name: 📥 Checkout commit graph only (promote)
+        if: steps.plan.outputs.action == 'release' && steps.plan.outputs.needs_build == 'false'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          sparse-checkout: .github
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
+
+      - name: 📊 Refresh sha7 after tag checkout
+        id: sha
+        if: steps.plan.outputs.action != 'skip'
+        run: |
+          set -euo pipefail
+          if [ -d .git ]; then
+            sha7="$(git rev-parse --short=7 HEAD)"
+          else
+            sha7="${{ steps.plan.outputs.sha7 }}"
+          fi
+          echo "sha7=$sha7" >> "$GITHUB_OUTPUT"
+
+      # ── 3. Release Guards ───────────────────────────────────────────────────
+      - name: 🛡️ Guard — released commit must be reachable from trunk
+        if: steps.plan.outputs.environment == 'staging' || steps.plan.outputs.environment == 'prod'
+        env:
+          TRUNK_BRANCH: ${{ inputs.trunk_branch }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet --filter=blob:none origin "$TRUNK_BRANCH"
+          if ! git merge-base --is-ancestor HEAD "origin/$TRUNK_BRANCH"; then
+            echo "::error::tag $(git describe --tags --exact-match 2>/dev/null || echo HEAD) is not an ancestor of origin/$TRUNK_BRANCH"
+            exit 1
+          fi
+
+      # Blobless + sparse clone of gitops into $RUNNER_TEMP/gitops-repo so:
+      #   - Docker build context (.) stays completely clean
+      #   - Unrelated manifests (e.g. 39k-line ARC CRDs) are never downloaded
+      #   - The subsequent GitOps update step reuses this exact local clone
+      - name: 🛡️ Guard — production version
+        if: steps.plan.outputs.environment == 'prod'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITOPS_PAT }}
+          OWNER: ${{ github.repository_owner }}
+          GITOPS_REPO: ${{ inputs.gitops_repo }}
+          SERVICE: ${{ inputs.service_name }}
+          VERSION: ${{ inputs.version }}
+          ALLOW_ROLLBACK: ${{ inputs.allow_rollback }}
+          BREAK_GLASS: ${{ inputs.break_glass_reason }}
+        run: |
+          set -euo pipefail
+          repo_dir="$RUNNER_TEMP/gitops-repo"
+          rm -rf "$repo_dir"
+          git clone -q --filter=blob:none --no-checkout --sparse \
+            "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${GITOPS_REPO}.git" "$repo_dir"
+          cd "$repo_dir"
+          git sparse-checkout set --no-cone "apps/$SERVICE"
+          git checkout -q main
+
+          overlay() {
+            local env="$1" f
+            for f in "apps/$SERVICE/overlays/$env/deployment-patch.yaml" \
+                     "apps/$SERVICE/overlays/$env/api-deployment-patch.yaml" \
+                     "apps/$SERVICE/$env/deployment-patch.yaml" \
+                     "apps/$SERVICE/$env/api-deployment-patch.yaml"; do
+              if [ -f "$f" ]; then printf '%s' "$f"; return 0; fi
+            done
+            return 1
+          }
+
+          release_of() {
+            sed -n 's/^[[:space:]]*image:[[:space:]]*[^[:space:]]*:\([^[:space:]]*\).*/\1/p' \
+              | head -1 | sed 's/-rc\..*$//'
+          }
+
+          rank() {
+            local v="${1:-}"
+            v="${v#v}"; v="${v%%-*}"; v="${v%%+*}"
+            if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then return 1; fi
+            local IFS=.
+            set -- $v
+            printf '%d%04d%04d' "$1" "$2" "$3"
+          }
+
+          staging_file="$(overlay staging)" || { echo "::error::no staging overlay for $SERVICE"; exit 1; }
+          prod_file="$(overlay prod)" || prod_file=""
+
+          staging_now="$(release_of < "$staging_file")"
+          prod_now=""
+          if [ -n "$prod_file" ]; then prod_now="$(release_of < "$prod_file")"; fi
+
+          {
+            echo "### 🛡️ Production guard"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| asked for | \`$VERSION\` |"
+            echo "| staging runs | \`${staging_now:-unknown}\` |"
+            echo "| production runs | \`${prod_now:-unknown}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          fail=0
+
+          ever=false
+          for rev in $(git log --follow --format=%H -- "$staging_file"); do
+            was="$(git show "$rev:$staging_file" 2>/dev/null | release_of)" || was=""
+            if [ "$was" = "$VERSION" ]; then ever=true; break; fi
+          done
+          if [ "$ever" = true ]; then
+            echo "✅ \`$VERSION\` ran on staging" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$BREAK_GLASS" ]; then
+            if [ "${#BREAK_GLASS}" -lt 20 ]; then
+              echo "::error::break_glass_reason must be a written reason of at least 20 characters"
+              fail=1
+            else
+              echo "::warning::BREAK GLASS — $VERSION never ran on staging. Reason: $BREAK_GLASS"
+              echo "⚠️ **break glass** — \`$VERSION\` never ran on staging. Reason: $BREAK_GLASS" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "::error::$VERSION never appeared in $staging_file — tag it to staging first, or pass break_glass_reason."
+            fail=1
+          fi
+
+          want="$(rank "$VERSION")" || want=""
+          have="$(rank "$prod_now")" || have=""
+          if [ -n "$want" ] && [ -n "$have" ] && [ "$want" -lt "$have" ]; then
+            if [ "$ALLOW_ROLLBACK" = "true" ]; then
+              echo "::warning::rolling production back from $prod_now to $VERSION"
+              echo "⚠️ rollback \`$prod_now\` -> \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::$VERSION is older than $prod_now on production. Pass allow_rollback if intended."
+              fail=1
+            fi
+          fi
+
+          top="$(rank "$staging_now")" || top=""
+          if [ -n "$want" ] && [ -n "$top" ] && [ "$top" -gt "$want" ]; then
+            echo "::warning::staging has moved on to $staging_now; production is taking $VERSION"
+            echo "ℹ️ staging is ahead — it runs \`$staging_now\`, this ships \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          exit $fail
+
+      # ── 3b. Optional Runner Unit/Fixture Tests (bounded RAM, 0% impact if unset) ─
+      - name: 🧪 Run unit/fixture tests (runner)
+        if: steps.plan.outputs.action != 'skip' && inputs.test_command != '' && steps.plan.outputs.needs_build == 'true'
+        env:
+          TEST_CMD: ${{ inputs.test_command }}
+          NODE_OPTIONS: --max-old-space-size=${{ inputs.node_max_old_space_size }}
+          CI: "true"
+        run: |
+          set -euo pipefail
+          bash -c "$TEST_CMD"
+
+      # ── 4. GHCR Auth & Trunk Build Wait ─────────────────────────────────────
+      - name: 🔐 Login to GHCR
+        if: steps.plan.outputs.action != 'skip'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITOPS_PAT || github.token }}
+
+      - name: ⏳ Wait for the trunk build
+        id: wait
+        if: >-
+          steps.plan.outputs.action == 'release'
+          && steps.plan.outputs.artifact == 'promote'
+          && steps.plan.outputs.environment == 'staging'
+        env:
+          SRC: ${{ steps.plan.outputs.source_image }}
+          TIMEOUT_SECONDS: "900"
+        run: |
+          set -uo pipefail
+          deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
+          while :; do
+            if docker buildx imagetools inspect "$SRC" >/dev/null 2>&1; then
+              echo "missing=false" >> "$GITHUB_OUTPUT"
+              echo "\`$SRC\` is ready" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then break; fi
+            echo "waiting for $SRC to be pushed by the trunk build ..."
+            sleep 15
+          done
+          echo "missing=true" >> "$GITHUB_OUTPUT"
+          echo "::warning::$SRC did not appear within ${TIMEOUT_SECONDS}s — falling back to source build"
+          echo "⚠️ trunk build never landed \`$SRC\`; built from source in this run" >> "$GITHUB_STEP_SUMMARY"
+
+      # Materialize full working tree only if promote fell back to building from source.
+      - name: 📥 Materialize source for fallback build
+        if: steps.wait.outputs.missing == 'true'
+        run: |
+          set -euo pipefail
+          git sparse-checkout disable
+
+      # ── 5. Buildx Setup (Remote Persistent BuildKit OR Bounded Local Driver) ──
+      - name: 🛠️ Set up Buildx (remote persistent BuildKit)
+        if: >-
+          steps.plan.outputs.action != 'skip'
+          && inputs.buildkit_endpoint != ''
+          && (steps.plan.outputs.needs_build == 'true' || steps.wait.outputs.missing == 'true')
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver: remote
+          endpoint: ${{ inputs.buildkit_endpoint }}
+
+      - name: 🛠️ Set up Buildx (local docker-container fallback)
+        if: >-
+          steps.plan.outputs.action != 'skip'
+          && inputs.buildkit_endpoint == ''
+          && (steps.plan.outputs.needs_build == 'true' || steps.wait.outputs.missing == 'true')
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker-container
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+
+      # ── 6. Cache & Build Args Resolution ────────────────────────────────────
+      - name: 📐 Resolve cache refs
+        id: cache
+        if: >-
+          steps.plan.outputs.action != 'skip'
+          && (steps.plan.outputs.needs_build == 'true' || steps.wait.outputs.missing == 'true')
+        env:
+          ACTION: ${{ steps.plan.outputs.action }}
+          IMAGE_NAME: ${{ inputs.image_name || github.event.repository.name }}
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          CACHE_MODE: ${{ steps.plan.outputs.cache_mode }}
+          CACHE_FROM: ${{ inputs.cache_from }}
+          CACHE_TO: ${{ inputs.cache_to }}
+        run: |
+          set -euo pipefail
+          # Fix :cache-none bug: PRs (verify) and parked main builds map to dev cache.
+          cache_env="$ENVIRONMENT"
+          if [ "$cache_env" = "none" ] || [ -z "$cache_env" ]; then
+            cache_env="dev"
+          fi
+
+          cache_base="$(printf '%s/%s' "$REGISTRY" "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          ref="${cache_base}:cache-${cache_env}"
+          dev_ref="${cache_base}:cache-dev"
+
+          if [ -n "$CACHE_FROM" ] || [ -n "$CACHE_TO" ]; then
+            from="$CACHE_FROM"
+            to="$CACHE_TO"
+          elif [ "$CACHE_MODE" = "local-only" ] || [ "$CACHE_MODE" = "none" ]; then
+            from=""
+            to=""
+          else
+            if [ "$cache_env" = "dev" ]; then
+              from="type=registry,ref=${ref}"
+            else
+              from="$(printf 'type=registry,ref=%s\ntype=registry,ref=%s' "$ref" "$dev_ref")"
+            fi
+            if [ "$ACTION" = "verify" ]; then
+              to=""
+            else
+              # mode=min + zstd avoids 13.2 GiB in-memory compression spikes and lowers GHCR blobs.
+              to="type=registry,ref=${ref},mode=min,compression=zstd,image-manifest=true,oci-mediatypes=true,ignore-error=true"
+            fi
+          fi
+
+          {
+            echo "from<<__EOF__"
+            printf '%s\n' "$from"
+            echo "__EOF__"
+            echo "to<<__EOF__"
+            printf '%s\n' "$to"
+            echo "__EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 🔧 Resolve build args
+        id: args
+        if: >-
+          steps.plan.outputs.action != 'skip'
+          && (steps.plan.outputs.needs_build == 'true' || steps.wait.outputs.missing == 'true')
+        env:
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          DEFAULT_ARGS: ${{ inputs.build_args }}
+          DEV_ARGS: ${{ inputs.dev_build_args }}
+          STAGING_ARGS: ${{ inputs.staging_build_args }}
+          PROD_ARGS: ${{ inputs.prod_build_args }}
+        run: |
+          set -euo pipefail
+          case "$ENVIRONMENT" in
+            staging) picked="$STAGING_ARGS" ;;
+            prod)    picked="$PROD_ARGS" ;;
+            *)       picked="$DEV_ARGS" ;;
+          esac
+          {
+            echo "value<<__EOF__"
+            printf '%s\n%s\n' "$DEFAULT_ARGS" "$picked" | grep -v '^[[:space:]]*$' || true
+            echo "__EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 🛡️ Guard — every build arg is declared in the Dockerfile
+        if: >-
+          steps.plan.outputs.action != 'skip'
+          && (steps.plan.outputs.needs_build == 'true' || steps.wait.outputs.missing == 'true')
+          && steps.args.outputs.value != ''
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ steps.args.outputs.value }}
+          STRICT: ${{ inputs.strict_build_args }}
+        run: |
+          set -uo pipefail
+          missing=""
+          while IFS= read -r line; do
+            key="${line%%=*}"; key="$(printf '%s' "$key" | tr -d '[:space:]')"
+            [ -n "$key" ] || continue
+            case "$key" in \#*) continue ;; esac
+            grep -qE "^[[:space:]]*ARG[[:space:]]+${key}([[:space:]]|=|\$)" "$DOCKERFILE" \
+              || missing="$missing $key"
+          done <<< "$BUILD_ARGS"
+
+          [ -n "$missing" ] || { echo "all build args are declared"; exit 0; }
+          echo "### ⚠️ build args with no \`ARG\` in $DOCKERFILE" >> "$GITHUB_STEP_SUMMARY"
+          for k in $missing; do echo "- \`$k\` — value is discarded" >> "$GITHUB_STEP_SUMMARY"; done
+          if [ "$STRICT" = "true" ]; then
+            echo "::error::undeclared build args:$missing"
+            exit 1
+          fi
+          echo "::warning::undeclared build args (discarded by docker):$missing"
+
+      - name: 🏷️ Resolve image tags
+        id: tagset
+        if: >-
+          steps.plan.outputs.action != 'skip'
+          && (steps.plan.outputs.needs_build == 'true' || steps.wait.outputs.missing == 'true')
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}
+          SOURCE_IMAGE: ${{ steps.plan.outputs.source_image }}
+          FALLBACK: ${{ steps.wait.outputs.missing }}
+        run: |
+          set -euo pipefail
+          {
+            echo "value<<__EOF__"
+            printf '%s\n' "$IMAGE"
+            if [ "${FALLBACK:-}" = "true" ] && [ -n "${SOURCE_IMAGE:-}" ]; then
+              printf '%s\n' "$SOURCE_IMAGE"
+            fi
+            echo "__EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+      # ── 7. Test Target (optional), Build OR Promote ─────────────────────────
+      - name: 🧪 Run unit/fixture tests (BuildKit target)
+        if: >-
+          steps.plan.outputs.action != 'skip'
+          && inputs.test_target != ''
+          && (steps.plan.outputs.needs_build == 'true' || steps.wait.outputs.missing == 'true')
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.test_target }}
+          push: false
+          outputs: type=cacheonly
+          platforms: ${{ inputs.platforms }}
+          secrets: |
+            NODE_AUTH_TOKEN=${{ secrets.NODE_AUTH_TOKEN }}
+          build-args: ${{ steps.args.outputs.value }}
+          cache-from: ${{ steps.cache.outputs.from }}
+
+      - name: 🐳 Build & Push
+        id: docker_build
+        if: >-
+          steps.plan.outputs.action != 'skip'
+          && (steps.plan.outputs.needs_build == 'true' || steps.wait.outputs.missing == 'true')
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          push: ${{ steps.plan.outputs.push == 'true' }}
+          tags: ${{ steps.tagset.outputs.value }}
+          platforms: ${{ inputs.platforms }}
+          provenance: false
+          sbom: false
+          secrets: |
+            NODE_AUTH_TOKEN=${{ secrets.NODE_AUTH_TOKEN }}
+          build-args: |
+            ${{ steps.args.outputs.value }}
+            APP_VERSION=${{ steps.plan.outputs.version }}
+            GIT_COMMIT=${{ steps.sha.outputs.sha7 }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.plan.outputs.version }}
+          cache-from: ${{ steps.cache.outputs.from }}
+          cache-to: ${{ steps.cache.outputs.to }}
+
+      - name: 🏷️ Promote (retag, no rebuild)
+        id: promote
+        if: >-
+          steps.plan.outputs.action == 'release'
+          && steps.plan.outputs.artifact == 'promote'
+          && steps.wait.outputs.missing != 'true'
+        env:
+          SRC: ${{ steps.plan.outputs.source_image }}
+          DST: ${{ steps.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+          if [ "$SRC" = "$DST" ]; then
+            docker buildx imagetools inspect "$DST" > /dev/null
+            echo "production points at the staging artifact \`$DST\` — nothing to retag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! docker buildx imagetools inspect "$SRC" > /dev/null 2>&1; then
+            echo "::error::$SRC does not exist — that commit was never built, so it was never validated"
+            exit 1
+          fi
+          docker buildx imagetools create -t "$DST" "$SRC"
+          echo "retagged \`$SRC\` -> \`$DST\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # ── 8. Patch GitOps & Push (before any GHCR housekeeping) ───────────────
+      - name: 🔄 Patch GitOps image and push
+        id: gitops_push
+        if: steps.plan.outputs.environment != 'none' && steps.plan.outputs.action != 'skip'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.GITOPS_PAT }}
+          OWNER: ${{ github.repository_owner }}
+          GITOPS_REPO: ${{ inputs.gitops_repo }}
+          SERVICE: ${{ inputs.service_name }}
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          IMAGE: ${{ steps.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:-]*:[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::refusing to write image ref '$IMAGE' — not a plain registry/name:tag"
+            exit 1
+          fi
+
+          repo_dir="$RUNNER_TEMP/gitops-repo"
+          if [ ! -d "$repo_dir/.git" ]; then
+            git clone -q --depth=1 --filter=blob:none --no-checkout --sparse \
+              "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${GITOPS_REPO}.git" "$repo_dir"
+            git -C "$repo_dir" sparse-checkout set --no-cone "apps/$SERVICE"
+            git -C "$repo_dir" checkout -q main
+          fi
+
+          cd "$repo_dir"
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+
+          prog="$RUNNER_TEMP/set-image.awk"
+          cat > "$prog" <<'AWK'
+          # mode=set: print the file with the image replaced; mode=get: print each image.
+          function path(   i, p) {
+            p = ""
+            for (i = 1; i <= depth; i++) p = p (i > 1 ? "." : "") key[i]
+            return p
+          }
+          BEGIN { depth = 0; hits = 0; want = "spec.template.spec.containers.[0].image"; q1 = "\047" }
+          {
+            line = $0
+            if (line ~ /^(---|\.\.\.)([ \t]|$)/) { depth = 0; if (mode == "set") print line; next }
+            if (line ~ /^[ \t]*(#.*)?$/)        { if (mode == "set") print line; next }
+            if (line ~ /^ *\t/) { print "tab indentation at line " NR > "/dev/stderr"; bad = 1; exit 2 }
+
+            match(line, /^ */); ind = RLENGTH; rest = substr(line, ind + 1)
+
+            while (rest ~ /^-( |$)/) {
+              while (depth > 0 && lvl[depth] > ind) depth--
+              if (depth > 0 && lvl[depth] == ind && key[depth] ~ /^\[/) { n = idx[depth] + 1; depth-- } else n = 0
+              depth++; lvl[depth] = ind; key[depth] = "[" n "]"; idx[depth] = n
+              match(rest, /^-( +|$)/); ind += RLENGTH; rest = substr(rest, RLENGTH + 1)
+            }
+
+            if (rest != "" && match(rest, /^[^ #:"{[][^:]*:([ \t]|$)/)) {
+              k = substr(rest, 1, RLENGTH); sub(/:[ \t]?$/, "", k)
+              while (depth > 0 && lvl[depth] >= ind) depth--
+              depth++; lvl[depth] = ind; key[depth] = k
+
+              if (lvl[1] == 0 && path() == want) {
+                pre = substr(line, 1, ind + length(k) + 1)
+                tail = substr(line, length(pre) + 1)
+                match(tail, /^[ \t]*/); pre = pre substr(tail, 1, RLENGTH); tail = substr(tail, RLENGTH + 1)
+                c = substr(tail, 1, 1)
+                if (c == "\"" || c == q1) {
+                  e = index(substr(tail, 2), c)
+                  if (e == 0) { print "unterminated quoted image at line " NR > "/dev/stderr"; bad = 1; exit 2 }
+                  val = substr(tail, 2, e - 1); post = substr(tail, e + 2)
+                } else {
+                  if (match(tail, /[ \t]+#/)) { val = substr(tail, 1, RSTART - 1); post = substr(tail, RSTART) }
+                  else                        { val = tail; post = "" }
+                  sub(/[ \t]+$/, "", val); c = ""
+                }
+                if (val == "" || val ~ /^[|>&*!]/) { print "image at line " NR " is not a plain scalar" > "/dev/stderr"; bad = 1; exit 2 }
+                hits++
+                if (mode == "get") { print val; next }
+                line = pre c image c post
+              }
+            }
+            if (mode == "set") print line
+          }
+          END {
+            if (bad) exit 2
+            if (hits == 0) { print "no .spec.template.spec.containers[0].image line found" > "/dev/stderr"; exit 3 }
+          }
+          AWK
+
+          for attempt in 1 2 3 4 5; do
+            git fetch -q --depth=1 origin main
+            git reset -q --hard FETCH_HEAD
+
+            target=""
+            for f in "apps/$SERVICE/overlays/$ENVIRONMENT/deployment-patch.yaml" \
+                     "apps/$SERVICE/overlays/$ENVIRONMENT/api-deployment-patch.yaml" \
+                     "apps/$SERVICE/$ENVIRONMENT/deployment-patch.yaml" \
+                     "apps/$SERVICE/$ENVIRONMENT/api-deployment-patch.yaml"; do
+              [ -f "$f" ] || continue
+              target="$f"; break
+            done
+            if [ -z "$target" ]; then
+              echo "::error::no deployment patch for $SERVICE/$ENVIRONMENT under apps/$SERVICE/{overlays/,}$ENVIRONMENT/"
+              exit 1
+            fi
+
+            if ! awk -v mode=set -v image="$IMAGE" -f "$prog" "$target" > "$RUNNER_TEMP/patched"; then
+              echo "::error::could not place the image in $target — edit it by hand"
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/patched" > "$target"
+
+            got="$(awk -v mode=get -f "$prog" "$target" | sort -u)"
+            if [ "$got" != "$IMAGE" ]; then
+              echo "::error::patch did not take effect in $target (reads back: ${got//$'\n'/ })"
+              exit 1
+            fi
+            read -r added deleted _ < <(git diff --numstat -- "$target"; echo "0 0 -")
+            stray="$(git diff -U0 -- "$target" | sed -e '/^+++ /d' -e '/^--- /d' -e '/^[-+]/!d' \
+                     | grep -cvE '^[-+][[:space:]]*(- )?image:[[:space:]]' || true)"
+            if [ "$added" != "$deleted" ] || [ "$stray" != "0" ]; then
+              echo "::error::patch changed more than the image line(s) in $target (+$added -$deleted, $stray other)"
+              exit 1
+            fi
+
+            if git diff --quiet; then
+              echo "\`$target\` already points at \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            git commit -qam "chore(${ENVIRONMENT}): ${SERVICE} -> ${IMAGE##*:}"
+            if git push -q origin HEAD:refs/heads/main; then
+              echo "updated \`$target\` -> \`$IMAGE\` (attempt $attempt)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::notice::gitops moved under us, re-applying (attempt $attempt)"
+            sleep $(( attempt * 3 + RANDOM % 5 ))
+          done
+          echo "::error::could not land the image bump after 5 attempts — gitops is unusually busy"
+          exit 1
+
+      # ── 9. Notify Teams (same pod, no extra cold-start) ─────────────────────
+      - name: 🔔 Notify Teams
+        if: always() && steps.plan.outputs.environment != 'none' && steps.plan.outputs.action != 'skip'
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          STATUS: ${{ steps.gitops_push.outcome }}
+          SERVICE: ${{ inputs.service_name }}
+          ENVIRONMENT: ${{ steps.plan.outputs.environment }}
+          IMAGE: ${{ steps.plan.outputs.image }}
+          ALLOW_ROLLBACK: ${{ inputs.allow_rollback }}
+          BREAK_GLASS: ${{ inputs.break_glass_reason }}
+        run: |
+          set -euo pipefail
+          [ -n "${TEAMS_WEBHOOK_URL:-}" ] || { echo "no webhook, skipping"; exit 0; }
+          if [ "$STATUS" = "success" ]; then color=2ea043; icon="✅ deployed"; else color=d1242f; icon="❌ failed"; fi
+
+          note=""
+          if [ "${ALLOW_ROLLBACK:-false}" = "true" ]; then note="rollback"; fi
+          if [ -n "${BREAK_GLASS:-}" ]; then note="${note:+$note; }break glass: $BREAK_GLASS"; fi
+          extra=""
+          if [ -n "$note" ]; then
+            note="$(printf '%s' "$note" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+            extra="$(printf ',{"name":"Note","value":"%s"}' "$note")"
+          fi
+          payload=$(printf '{"@type":"MessageCard","@context":"http://schema.org/extensions","themeColor":"%s","summary":"%s %s","sections":[{"activityTitle":"%s — %s","facts":[{"name":"Service","value":"%s"},{"name":"Environment","value":"%s"},{"name":"Image","value":"%s"},{"name":"Actor","value":"%s"}%s]}],"potentialAction":[{"@type":"OpenUri","name":"View run","targets":[{"os":"default","uri":"%s"}]}]}' \
+            "$color" "$SERVICE" "$ENVIRONMENT" "$icon" "$SERVICE" "$SERVICE" "$ENVIRONMENT" "$IMAGE" \
+            "$GITHUB_ACTOR" "$extra" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+          curl -sS --connect-timeout 10 --max-time 20 \
+            -H 'Content-Type: application/json' -d "$payload" "$TEAMS_WEBHOOK_URL" \
+            || echo "::warning::Teams notification failed"
+
+      - name: 📊 Pipeline timing summary
+        if: always() && steps.plan.outputs.action != 'skip'
+        env:
+          START_EPOCH: ${{ steps.plan.outputs.start_epoch }}
+          RUNNER_LABEL: ${{ inputs.runner_label }}
+          BUILDKIT_MODE: ${{ inputs.buildkit_endpoint != '' && 'remote' || 'local' }}
+          CACHE_MODE: ${{ steps.plan.outputs.cache_mode }}
+          GITOPS_AUTH: ${{ steps.auth_detect.outputs.gitops_auth }}
+        run: |
+          set -euo pipefail
+          if [ -n "${START_EPOCH:-}" ]; then
+            elapsed="$(( $(date +%s) - START_EPOCH ))s"
+          else
+            elapsed="N/A"
+          fi
+          {
+            echo "### 📊 Pipeline timing summary"
+            echo "| Metric | Value |"
+            echo "|---|---|"
+            echo "| Runner | \`${RUNNER_LABEL}\` |"
+            echo "| BuildKit | \`${BUILDKIT_MODE}\` |"
+            echo "| Cache mode | \`${CACHE_MODE}\` |"
+            echo "| GitOps auth | \`${GITOPS_AUTH:-unknown}\` |"
+            echo "| Total seconds to deploy | **${elapsed}** |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── 10. Post-deploy GHCR Housekeeping (off critical path, parallelized) ──
+      - name: 🧹 Remove untagged images (post-deploy)
+        if: always() && steps.plan.outputs.push == 'true' && steps.plan.outputs.action != 'skip'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITOPS_PAT || github.token }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: ${{ inputs.image_name || github.event.repository.name }}
+          KEEP: "10"
+        run: |
+          set -uo pipefail
+          versions=$(gh api "/orgs/$OWNER/packages/container/$PACKAGE/versions?per_page=100" 2>/dev/null) || {
+            echo "package not readable yet — nothing to clean"; exit 0; }
+          stale=$(printf '%s' "$versions" | jq -r --argjson keep "$KEEP" \
+            '.[$keep:][] | select(((.metadata.container.tags // []) | length) == 0) | .id')
+          [ -n "$stale" ] || { echo "no untagged versions to remove"; exit 0; }
+          printf '%s\n' "$stale" | xargs -P 4 -I{} sh -c \
+            'gh api -X DELETE "/orgs/$1/packages/container/$2/versions/$3" >/dev/null 2>&1 && echo "deleted untagged version $3" || echo "could not delete $3"' \
+            _ "$OWNER" "$PACKAGE" "{}"

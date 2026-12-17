@@ -1,0 +1,852 @@
+# Reusable build → deploy pipeline for every telehealth service (backend + frontend).
+#
+# Replaces ci.yml / argocd.yml / argocd-frontend.yml (3 near-duplicate files, ~1,900 lines).
+#
+# BRANCH MODEL
+#   PR  → develop|main   build only, nothing pushed          (gate)
+#   push develop         build + push :<sha7> → deploy dev
+#   push main            build + push :<sha7> → NO deploy    (release staging area)
+#   tag  vX.Y.Z (on main) → deploy staging
+#   workflow_dispatch(version) → deploy prod
+#
+# ARTIFACT MODE — derived from the build args; `artifact:` only overrides it
+#   staging_build_args == prod_build_args  → promote   (typical backend: no per-env args)
+#   they differ                            → rebuild   (typical frontend)
+#   promote  backend — retag the image already validated on dev. No rebuild, same digest.
+#              staging :vX.Y.Z          prod :vX.Y.Z   (same image; prod overlay just points at it)
+#   rebuild  frontend — build-time args differ per env, so the artifact cannot be promoted.
+#              Same *commit*, different args.
+#              staging :vX.Y.Z-rc.<sha7>  prod :vX.Y.Z
+#            Move a frontend to `promote` once it reads config at runtime instead.
+#
+# IMAGE TAGS — :vX.Y.Z always means "this is what production runs", FE and BE alike.
+#   A frontend on staging is a *candidate*: production rebuilds it with prod args, so it
+#   carries -rc.<sha7>. The git tag stays plain vX.Y.Z for every repo — CI derives the rest.
+#
+# USAGE (in the service repo, .github/workflows/deploy.yml)
+#
+#   name: deploy
+#   on:
+#     pull_request:
+#       branches: [develop, main]
+#     push:
+#       branches: [develop, main]
+#       tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+#     workflow_dispatch:
+#       inputs:
+#         version: { description: "version already on staging, e.g. v0.2.5", required: true, type: string }
+#   jobs:
+#     deploy:
+#       uses: telehealth-thailand/gitops/.github/workflows/deploy.yml@main
+#       with:
+#         service_name: drug-store-api      # = gitops apps/<service_name>/
+#         artifact: promote                 # frontend → rebuild
+#         version: ${{ inputs.version }}
+#       secrets:
+#         GITOPS_PAT: ${{ secrets.GITOPS_PAT }}
+#         TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+
+name: build → deploy
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        required: true
+        type: string
+        description: "gitops directory name — must match apps/<service_name>/"
+      image_name:
+        required: false
+        type: string
+        default: ""
+        description: "GHCR image name. Defaults to the repository name."
+      artifact:
+        required: false
+        type: string
+        default: "auto"
+        description: >-
+          auto (default) derives it: staging and production build args identical → promote,
+          otherwise rebuild. Set promote|rebuild only to override that.
+      dockerfile:
+        required: false
+        type: string
+        default: "Dockerfile"
+      dev_branch:
+        required: false
+        type: string
+        default: "develop"
+        description: "Branch that deploys to dev. Set to main for repos with no develop yet."
+      trunk_branch:
+        required: false
+        type: string
+        default: "main"
+        description: "Branch releases are tagged from. Tags must be reachable from it."
+      version:
+        required: false
+        type: string
+        default: ""
+        description: "Version to promote to production (workflow_dispatch only)"
+      build_args:
+        required: false
+        type: string
+        default: ""
+      dev_build_args:
+        required: false
+        type: string
+        default: ""
+      staging_build_args:
+        required: false
+        type: string
+        default: ""
+      prod_build_args:
+        required: false
+        type: string
+        default: ""
+      strict_build_args:
+        required: false
+        type: boolean
+        default: false
+        description: "Fail when a build arg has no matching ARG in the Dockerfile. Warns when false."
+      allow_rollback:
+        required: false
+        type: boolean
+        default: false
+        description: >-
+          Permit a production version older than the one production runs. Deliberate
+          rollbacks are legitimate; doing one by accident is not, so it must be asked for.
+      break_glass_reason:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Ship a version that never ran on staging. Requires a written reason (>= 20
+          characters), which is put in the run summary and the Teams card.
+      cache_from:
+        required: false
+        type: string
+        default: ""
+      cache_to:
+        required: false
+        type: string
+        default: ""
+      runner_label:
+        required: false
+        type: string
+        default: "tlh-be-runner"
+      gitops_repo:
+        required: false
+        type: string
+        default: "tlh-real-gitops"
+    secrets:
+      GITOPS_PAT:
+        required: true
+      GHCR_TOKEN:
+        required: false
+      TEAMS_WEBHOOK_URL:
+        required: false
+
+# No `permissions:` block on purpose. Everything that touches GHCR or the gitops repo
+# uses GITOPS_PAT, so GITHUB_TOKEN only ever checks out the caller's own repo. Declaring
+# permissions here would have to fit inside whatever the caller already has, and asking
+# for more than that fails the run before any job starts.
+
+concurrency:
+  group: deploy-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # Resolve what this event means and refuse it early if it violates the model.
+  # Every guard lives here so nothing is built or pushed before validation.
+  plan:
+    name: 🧭 Plan
+    runs-on: ${{ inputs.runner_label }}
+    outputs:
+      action: ${{ steps.ctx.outputs.action }}           # verify | build | release | skip
+      environment: ${{ steps.ctx.outputs.environment }} # none | dev | staging | prod
+      image: ${{ steps.ctx.outputs.image }}             # full ref to deploy
+      source_image: ${{ steps.ctx.outputs.source_image }}
+      sha7: ${{ steps.ctx.outputs.sha7 }}
+      version: ${{ steps.ctx.outputs.version }}
+      push: ${{ steps.ctx.outputs.push }}
+      artifact: ${{ steps.ctx.outputs.artifact }}
+    steps:
+      # workflow_dispatch runs on whatever ref the operator picked, which is not
+      # the released commit. Everything downstream must look at the tag instead.
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
+
+      - name: 🧭 Resolve context
+        id: ctx
+        env:
+          IMAGE_NAME: ${{ inputs.image_name || github.event.repository.name }}
+          DEV_BRANCH: ${{ inputs.dev_branch }}
+          TRUNK_BRANCH: ${{ inputs.trunk_branch }}
+          ARTIFACT: ${{ inputs.artifact }}
+          VERSION: ${{ inputs.version }}
+          STAGING_ARGS: ${{ inputs.staging_build_args }}
+          PROD_ARGS: ${{ inputs.prod_build_args }}
+        run: |
+          set -euo pipefail
+          base="$(printf '%s/%s' "$REGISTRY" "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          sha7="$(git rev-parse --short=7 HEAD)"
+          echo "sha7=$sha7" >> "$GITHUB_OUTPUT"
+
+          case "$ARTIFACT" in
+            auto|promote|rebuild) ;;
+            *) echo "::error::artifact must be 'auto', 'promote' or 'rebuild', got '$ARTIFACT'"; exit 1 ;;
+          esac
+
+          # An image can only be promoted when staging and production would build the
+          # exact same thing. That is a property of the build args, not of whether the
+          # service is a frontend — so derive it instead of trusting a label. Order is
+          # irrelevant, so compare the sorted non-blank lines.
+          norm() { printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | sed 's/[[:space:]]*$//' | sort; }
+          if [ "$(norm "$STAGING_ARGS")" = "$(norm "$PROD_ARGS")" ]; then
+            same_artifact=true
+          else
+            same_artifact=false
+          fi
+
+          if [ "$ARTIFACT" = "auto" ]; then
+            [ "$same_artifact" = true ] && ARTIFACT=promote || ARTIFACT=rebuild
+            echo "artifact mode: $ARTIFACT (derived)"
+          elif [ "$ARTIFACT" = "promote" ] && [ "$same_artifact" = false ]; then
+            # Promoting here would ship the staging build to production.
+            echo "::error::artifact is 'promote' but staging_build_args and prod_build_args differ — the staging image is not what production needs. Use 'rebuild' (or 'auto')."
+            exit 1
+          else
+            echo "artifact mode: $ARTIFACT (explicit)"
+          fi
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+
+          action=skip; environment=none; image=""; source_image=""; version=""; push=false
+
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            action=verify; image="${base}:pr-${sha7}"   # built, never pushed
+
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            [ -n "$VERSION" ] || { echo "::error::production deploy needs a version input"; exit 1; }
+            action=release; environment=prod; version="$VERSION"
+            source_image="${base}:${VERSION}"
+            # :vX.Y.Z is the released artifact in both modes — promoted for backends,
+            # rebuilt with prod args for frontends.
+            image="${base}:${VERSION}"
+            push=true
+
+          elif [ "${GITHUB_REF}" != "${GITHUB_REF#refs/tags/v}" ]; then
+            version="${GITHUB_REF#refs/tags/}"
+            action=release; environment=staging
+            source_image="${base}:${sha7}"
+            if [ "$ARTIFACT" = "promote" ]; then
+              image="${base}:${version}"
+            else
+              # Candidate: prod will rebuild this commit with prod args, so the plain
+              # version tag is reserved for that build. sha7 keeps it immutable.
+              image="${base}:${version}-rc.${sha7}"
+            fi
+            push=true
+
+          elif [ "${GITHUB_REF}" = "refs/heads/${DEV_BRANCH}" ]; then
+            action=build; environment=dev; image="${base}:${sha7}"; push=true
+
+          elif [ "${GITHUB_REF}" = "refs/heads/${TRUNK_BRANCH}" ]; then
+            # Parked: built and pushed so a tag can retag it later, but nothing deploys.
+            action=build; environment=none; image="${base}:${sha7}"; push=true
+          fi
+
+          {
+            echo "action=$action"
+            echo "environment=$environment"
+            echo "image=$image"
+            echo "source_image=$source_image"
+            echo "version=$version"
+            echo "push=$push"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "### 🧭 $action → ${environment}" >> "$GITHUB_STEP_SUMMARY"
+          echo "| image | \`${image:-none}\` |" >> "$GITHUB_STEP_SUMMARY"
+
+      # A tag that is not reachable from trunk means someone tagged a side branch —
+      # deploying it would put content on staging that trunk does not contain.
+      - name: 🛡️ Guard — released commit must be reachable from trunk
+        if: steps.ctx.outputs.environment == 'staging' || steps.ctx.outputs.environment == 'prod'
+        env:
+          TRUNK_BRANCH: ${{ inputs.trunk_branch }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "$TRUNK_BRANCH"
+          if ! git merge-base --is-ancestor HEAD "origin/$TRUNK_BRANCH"; then
+            echo "::error::tag $(git describe --tags --exact-match 2>/dev/null || echo HEAD) is not an ancestor of origin/$TRUNK_BRANCH"
+            exit 1
+          fi
+
+      - name: 📥 Checkout gitops (for the production guard)
+        if: steps.ctx.outputs.environment == 'prod'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/${{ inputs.gitops_repo }}
+          ref: main
+          token: ${{ secrets.GITOPS_PAT }}
+          path: .gitops-guard
+          # The guard walks the staging overlay's history, not just its current state.
+          fetch-depth: 0
+
+      # "Is this version on staging right now" is the wrong question. Production
+      # trailing staging is the normal state, so that check blocks a signed-off release
+      # the moment anyone tags something newer — and it is no stronger anyway: tag
+      # staging, dispatch a minute later, and nothing was ever tested. Ask three
+      # narrower questions instead, and let only the first two be fatal.
+      - name: 🛡️ Guard — production version
+        if: steps.ctx.outputs.environment == 'prod'
+        env:
+          SERVICE: ${{ inputs.service_name }}
+          VERSION: ${{ inputs.version }}
+          ALLOW_ROLLBACK: ${{ inputs.allow_rollback }}
+          BREAK_GLASS: ${{ inputs.break_glass_reason }}
+        run: |
+          set -euo pipefail
+          cd .gitops-guard
+
+          overlay() {   # $1 = environment → the patch file that carries its image
+            local env="$1" f
+            for f in "apps/$SERVICE/overlays/$env/deployment-patch.yaml" \
+                     "apps/$SERVICE/overlays/$env/api-deployment-patch.yaml" \
+                     "apps/$SERVICE/$env/deployment-patch.yaml" \
+                     "apps/$SERVICE/$env/api-deployment-patch.yaml"; do
+              if [ -f "$f" ]; then printf '%s' "$f"; return 0; fi
+            done
+            return 1
+          }
+
+          # Backends record :vX.Y.Z. Frontends record the :vX.Y.Z-rc.<sha7> candidate
+          # they were tested as — the same release, so drop the suffix.
+          release_of() {
+            sed -n 's/^[[:space:]]*image:[[:space:]]*[^[:space:]]*:\([^[:space:]]*\).*/\1/p' \
+              | head -1 | sed 's/-rc\..*$//'
+          }
+
+          # v1.7.9 sorts after v1.7.13 as text, so compare fields, not strings.
+          rank() {
+            local v="${1:-}"
+            v="${v#v}"; v="${v%%-*}"; v="${v%%+*}"
+            if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then return 1; fi
+            local IFS=.
+            set -- $v
+            printf '%d%04d%04d' "$1" "$2" "$3"
+          }
+
+          staging_file="$(overlay staging)" || { echo "::error::no staging overlay for $SERVICE"; exit 1; }
+          prod_file="$(overlay prod)" || prod_file=""
+
+          staging_now="$(release_of < "$staging_file")"
+          prod_now=""
+          if [ -n "$prod_file" ]; then prod_now="$(release_of < "$prod_file")"; fi
+
+          {
+            echo "### 🛡️ Production guard"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| asked for | \`$VERSION\` |"
+            echo "| staging runs | \`${staging_now:-unknown}\` |"
+            echo "| production runs | \`${prod_now:-unknown}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          fail=0
+
+          # 1. Did this version ever run on staging? Blocking — nothing else proves it
+          #    was tested. History, not the current value: staging moves on.
+          ever=false
+          for rev in $(git log --follow --format=%H -- "$staging_file"); do
+            was="$(git show "$rev:$staging_file" 2>/dev/null | release_of)" || was=""
+            if [ "$was" = "$VERSION" ]; then ever=true; break; fi
+          done
+          if [ "$ever" = true ]; then
+            echo "✅ \`$VERSION\` ran on staging" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$BREAK_GLASS" ]; then
+            if [ "${#BREAK_GLASS}" -lt 20 ]; then
+              echo "::error::break_glass_reason must be a written reason of at least 20 characters"
+              fail=1
+            else
+              echo "::warning::BREAK GLASS — $VERSION never ran on staging. Reason: $BREAK_GLASS"
+              echo "⚠️ **break glass** — \`$VERSION\` never ran on staging. Reason: $BREAK_GLASS" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "::error::$VERSION never appeared in $staging_file — it has never been on staging, so nothing tested it. Tag it to staging first, or pass break_glass_reason."
+            fail=1
+          fi
+
+          # 2. Is it a step forward? Blocking unless a rollback was actually asked for,
+          #    because the usual way to type an old version is by mistake.
+          want="$(rank "$VERSION")" || want=""
+          have="$(rank "$prod_now")" || have=""
+          if [ -n "$want" ] && [ -n "$have" ] && [ "$want" -lt "$have" ]; then
+            if [ "$ALLOW_ROLLBACK" = "true" ]; then
+              echo "::warning::rolling production back from $prod_now to $VERSION"
+              echo "⚠️ rollback \`$prod_now\` → \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::$VERSION is older than the $prod_now production runs. Pass allow_rollback if that is the intent."
+              fail=1
+            fi
+          fi
+
+          # 3. How far behind staging is it? Never fatal — this is the normal state, and
+          #    it was the old guard's only real check.
+          top="$(rank "$staging_now")" || top=""
+          if [ -n "$want" ] && [ -n "$top" ] && [ "$top" -gt "$want" ]; then
+            echo "::warning::staging has moved on to $staging_now; production is taking $VERSION"
+            echo "ℹ️ staging is ahead — it runs \`$staging_now\`, this ships \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          exit $fail
+
+  # ───────────────────────────────────────────────────────────────────────────
+  image:
+    name: 🏗️ Image
+    needs: plan
+    if: needs.plan.outputs.action != 'skip'
+    runs-on: ${{ inputs.runner_label }}
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
+
+      - name: 🔐 Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITOPS_PAT }}
+
+      # A promote retags the trunk build of this very commit, so that image has to
+      # exist. Tagging straight after a merge races the push build still producing it,
+      # and the release used to die on the spot. Wait for it instead; if it never
+      # arrives, build this commit here — same source, same bits as the build we were
+      # waiting for. Staging only: for production the source is the tested staging
+      # image, and a missing one means the version was never built, which must fail.
+      - name: ⏳ Wait for the trunk build
+        id: wait
+        if: >-
+          needs.plan.outputs.action == 'release'
+          && needs.plan.outputs.artifact == 'promote'
+          && needs.plan.outputs.environment == 'staging'
+        env:
+          SRC: ${{ needs.plan.outputs.source_image }}
+          TIMEOUT_SECONDS: "900"
+        run: |
+          set -uo pipefail
+          deadline=$(( $(date +%s) + TIMEOUT_SECONDS ))
+          while :; do
+            if docker buildx imagetools inspect "$SRC" >/dev/null 2>&1; then
+              echo "missing=false" >> "$GITHUB_OUTPUT"
+              echo "\`$SRC\` is ready" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then break; fi
+            echo "waiting for $SRC to be pushed by the trunk build …"
+            sleep 15
+          done
+          echo "missing=true" >> "$GITHUB_OUTPUT"
+          echo "::warning::$SRC did not appear within ${TIMEOUT_SECONDS}s — building this commit here instead"
+          echo "⚠️ trunk build never landed \`$SRC\`; built from source in this run" >> "$GITHUB_STEP_SUMMARY"
+
+      # Only a build needs a builder instance. A promote just moves a manifest with the
+      # buildx CLI plugin, so spinning one up would add a minute and a failure mode.
+      - name: 🛠️ Set up Buildx
+        if: >-
+          needs.plan.outputs.action != 'release'
+          || needs.plan.outputs.artifact == 'rebuild'
+          || steps.wait.outputs.missing == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: 📐 Cache refs
+        id: cache
+        if: >-
+          needs.plan.outputs.action != 'release'
+          || needs.plan.outputs.artifact == 'rebuild'
+          || steps.wait.outputs.missing == 'true'
+        env:
+          ACTION: ${{ needs.plan.outputs.action }}
+          IMAGE_NAME: ${{ inputs.image_name || github.event.repository.name }}
+          ENVIRONMENT: ${{ needs.plan.outputs.environment }}
+          CACHE_FROM: ${{ inputs.cache_from }}
+          CACHE_TO: ${{ inputs.cache_to }}
+        run: |
+          set -euo pipefail
+          cache_base="$(printf '%s/%s' "$REGISTRY" "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          ref="${cache_base}:cache-${ENVIRONMENT}"
+          from="${CACHE_FROM:-type=registry,ref=$ref}"
+          # A PR build is a gate, not an artifact — nothing ever consumes what it would
+          # export. Its environment is `none`, so it writes to :cache-none, a tag no
+          # other build reads. And mode=max makes buildkit hold every layer of every
+          # stage in memory while it compresses them, which is the single largest
+          # memory cost of a build. On 2026-08-25 one such PR build held 13.2 GiB and
+          # took node11187 down with it. Read cache on a PR, never write it.
+          if [ "$ACTION" = "verify" ]; then
+            to=""
+          else
+            # ignore-error: a registry cache export is dozens of blob uploads and is the
+            # first thing GHCR secondary-rate-limits. Losing the cache costs a slower next
+            # build; failing the job over it costs a deploy.
+            to="${CACHE_TO:-type=registry,ref=$ref,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true}"
+          fi
+          { echo "from=$from"; echo "to=$to"; } >> "$GITHUB_OUTPUT"
+
+      # PR, dev push, parked main push, and every `rebuild` release land here.
+      # Common args first, env-specific after — later wins, so per-env values override
+      # the shared ones instead of replacing the whole block.
+      - name: 🔧 Resolve build args
+        id: args
+        env:
+          ENVIRONMENT: ${{ needs.plan.outputs.environment }}
+          DEFAULT_ARGS: ${{ inputs.build_args }}
+          DEV_ARGS: ${{ inputs.dev_build_args }}
+          STAGING_ARGS: ${{ inputs.staging_build_args }}
+          PROD_ARGS: ${{ inputs.prod_build_args }}
+        run: |
+          set -euo pipefail
+          case "$ENVIRONMENT" in
+            staging) picked="$STAGING_ARGS" ;;
+            prod)    picked="$PROD_ARGS" ;;
+            *)       picked="$DEV_ARGS" ;;   # dev, PR and parked builds use dev config
+          esac
+          {
+            echo "value<<__EOF__"
+            printf '%s\n%s\n' "$DEFAULT_ARGS" "$picked" | grep -v '^[[:space:]]*$' || true
+            echo "__EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+      # Docker silently drops --build-arg values that no ARG declares, and ARG is
+      # scoped per build stage. That is how 25 build args across three frontends
+      # ended up doing nothing at all.
+      - name: 🛡️ Guard — every build arg is declared in the Dockerfile
+        if: steps.args.outputs.value != ''
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ steps.args.outputs.value }}
+          STRICT: ${{ inputs.strict_build_args }}
+        run: |
+          set -uo pipefail
+          missing=""
+          while IFS= read -r line; do
+            key="${line%%=*}"; key="$(printf '%s' "$key" | tr -d '[:space:]')"
+            [ -n "$key" ] || continue
+            case "$key" in \#*) continue ;; esac
+            grep -qE "^[[:space:]]*ARG[[:space:]]+${key}([[:space:]]|=|\$)" "$DOCKERFILE" \
+              || missing="$missing $key"
+          done <<< "$BUILD_ARGS"
+
+          [ -n "$missing" ] || { echo "all build args are declared ✓"; exit 0; }
+          echo "### ⚠️ build args with no \`ARG\` in $DOCKERFILE" >> "$GITHUB_STEP_SUMMARY"
+          for k in $missing; do echo "- \`$k\` — value is discarded" >> "$GITHUB_STEP_SUMMARY"; done
+          if [ "$STRICT" = "true" ]; then
+            echo "::error::undeclared build args:$missing"
+            exit 1
+          fi
+          echo "::warning::undeclared build args (discarded by docker):$missing"
+
+      - name: 🏷️ Resolve image tags
+        id: tagset
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          SOURCE_IMAGE: ${{ needs.plan.outputs.source_image }}
+          FALLBACK: ${{ steps.wait.outputs.missing }}
+        run: |
+          set -euo pipefail
+          {
+            echo "value<<__EOF__"
+            printf '%s\n' "$IMAGE"
+            # Standing in for the trunk build: publish its tag as well, or the next
+            # promote of this commit hits the same missing image.
+            if [ "${FALLBACK:-}" = "true" ] && [ -n "${SOURCE_IMAGE:-}" ]; then
+              printf '%s\n' "$SOURCE_IMAGE"
+            fi
+            echo "__EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 🐳 Build
+        if: >-
+          needs.plan.outputs.action != 'release'
+          || needs.plan.outputs.artifact == 'rebuild'
+          || steps.wait.outputs.missing == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          push: ${{ needs.plan.outputs.push == 'true' }}
+          tags: ${{ steps.tagset.outputs.value }}
+          platforms: linux/amd64
+          # A provenance attestation adds a second manifest to the index, which turns a
+          # single-platform image into something retagging and cleanup have to reason
+          # about. Not worth it here.
+          provenance: false
+          build-args: |
+            ${{ steps.args.outputs.value }}
+            APP_VERSION=${{ needs.plan.outputs.version }}
+            GIT_COMMIT=${{ needs.plan.outputs.sha7 }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+          cache-from: ${{ steps.cache.outputs.from }}
+          cache-to: ${{ steps.cache.outputs.to }}
+
+      # Backends never rebuild for staging: the bits that ran on dev are the bits
+      # that ship. imagetools retags by digest without pulling the layers.
+      - name: 🏷️ Promote (retag, no rebuild)
+        if: >-
+          needs.plan.outputs.action == 'release'
+          && needs.plan.outputs.artifact == 'promote'
+          && steps.wait.outputs.missing != 'true'
+        env:
+          SRC: ${{ needs.plan.outputs.source_image }}
+          DST: ${{ needs.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+          if [ "$SRC" = "$DST" ]; then
+            docker buildx imagetools inspect "$DST" > /dev/null
+            echo "production points at the staging artifact \`$DST\` — nothing to retag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! docker buildx imagetools inspect "$SRC" > /dev/null 2>&1; then
+            echo "::error::$SRC does not exist — that commit was never built, so it was never validated"
+            exit 1
+          fi
+          docker buildx imagetools create -t "$DST" "$SRC"
+          echo "retagged \`$SRC\` → \`$DST\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # Plain API call rather than actions/delete-package-versions, whose latest
+      # release still declares node20 and warns on every run. Housekeeping must never
+      # block a deploy, hence continue-on-error and the tolerant 404 handling.
+      - name: 🧹 Remove untagged images
+        if: needs.plan.outputs.push == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITOPS_PAT }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: ${{ inputs.image_name || github.event.repository.name }}
+          KEEP: "10"
+        run: |
+          set -uo pipefail
+          versions=$(gh api "/orgs/$OWNER/packages/container/$PACKAGE/versions?per_page=100" 2>/dev/null) || {
+            echo "package not readable yet — nothing to clean"; exit 0; }
+          # Newest first: keep the most recent $KEEP outright, then drop untagged leftovers.
+          stale=$(printf '%s' "$versions" | jq -r --argjson keep "$KEEP" \
+            '.[$keep:][] | select(((.metadata.container.tags // []) | length) == 0) | .id')
+          [ -n "$stale" ] || { echo "no untagged versions to remove"; exit 0; }
+          for id in $stale; do
+            gh api -X DELETE "/orgs/$OWNER/packages/container/$PACKAGE/versions/$id" >/dev/null 2>&1 \
+              && echo "deleted untagged version $id" || echo "could not delete $id"
+          done
+
+  # ───────────────────────────────────────────────────────────────────────────
+  gitops:
+    name: 🔄 GitOps
+    needs: [plan, image]
+    if: needs.plan.outputs.environment != 'none'
+    runs-on: ${{ inputs.runner_label }}
+    # The whole job is a checkout and a one-line commit. Anything past a few minutes
+    # is a hang, and a hang mid-release reads as "still deploying".
+    timeout-minutes: 10
+    steps:
+      - name: 📥 Checkout gitops
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/${{ inputs.gitops_repo }}
+          ref: main
+          token: ${{ secrets.GITOPS_PAT }}
+          fetch-depth: 1
+
+      # Newer services live under overlays/<env>/, older ones under <env>/.
+      # Not finding a file is a failure, never a silent no-op.
+      #
+      # Humans push to gitops all day, so a race is normal, not exceptional. We never
+      # rebase: the checkout is shallow (depth 1) and rebasing a shallow history fails
+      # by replaying from the grafted root. Instead each attempt resets to the current
+      # main and re-applies the one line we own — that cannot conflict, and any edit a
+      # developer made to the same file in the meantime survives untouched.
+      #
+      # No yq. This used to download a 15 MB yq binary from github.com on every run, and
+      # through the ARC runners' egress that crawled (2–5 MB in 120 s) then died with
+      # broken pipes, failing the job after ~8.5 min with the image already promoted.
+      # The edit is one scalar, so an awk script that ships with the workflow sets it.
+      # It walks the YAML block structure to the same node yq set — the image of
+      # .spec.template.spec.containers[0], in every document of the file — and rewrites
+      # only the value on that line, keeping indentation, quotes and trailing comments
+      # (byte-identical to yq's output on every overlay this pipeline bumps). It
+      # refuses anything it cannot place instead of guessing, and the result is checked
+      # before committing: only image lines changed, and every one reads back as $IMAGE.
+      - name: 🔄 Patch image and push
+        timeout-minutes: 5
+        env:
+          SERVICE: ${{ inputs.service_name }}
+          ENVIRONMENT: ${{ needs.plan.outputs.environment }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+
+          # Plain YAML scalar only: no spaces, quotes, '#' or backslashes can reach the file.
+          if ! [[ "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:-]*:[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::refusing to write image ref '$IMAGE' — not a plain registry/name:tag"
+            exit 1
+          fi
+
+          prog="$RUNNER_TEMP/set-image.awk"
+          cat > "$prog" <<'AWK'
+          # mode=set: print the file with the image replaced; mode=get: print each image.
+          function path(   i, p) {
+            p = ""
+            for (i = 1; i <= depth; i++) p = p (i > 1 ? "." : "") key[i]
+            return p
+          }
+          BEGIN { depth = 0; hits = 0; want = "spec.template.spec.containers.[0].image"; q1 = "\047" }
+          {
+            line = $0
+            if (line ~ /^(---|\.\.\.)([ \t]|$)/) { depth = 0; if (mode == "set") print line; next }
+            if (line ~ /^[ \t]*(#.*)?$/)        { if (mode == "set") print line; next }
+            if (line ~ /^ *\t/) { print "tab indentation at line " NR > "/dev/stderr"; bad = 1; exit 2 }
+
+            match(line, /^ */); ind = RLENGTH; rest = substr(line, ind + 1)
+
+            # Sequence entries. An entry at the same indent as the previous entry of its
+            # sequence is the next index; otherwise it opens index 0.
+            while (rest ~ /^-( |$)/) {
+              while (depth > 0 && lvl[depth] > ind) depth--
+              if (depth > 0 && lvl[depth] == ind && key[depth] ~ /^\[/) { n = idx[depth] + 1; depth-- } else n = 0
+              depth++; lvl[depth] = ind; key[depth] = "[" n "]"; idx[depth] = n
+              match(rest, /^-( +|$)/); ind += RLENGTH; rest = substr(rest, RLENGTH + 1)
+            }
+
+            if (rest != "" && match(rest, /^[^ #:"{[][^:]*:([ \t]|$)/)) {
+              k = substr(rest, 1, RLENGTH); sub(/:[ \t]?$/, "", k)
+              while (depth > 0 && lvl[depth] >= ind) depth--
+              depth++; lvl[depth] = ind; key[depth] = k
+
+              if (lvl[1] == 0 && path() == want) {
+                pre = substr(line, 1, ind + length(k) + 1)
+                tail = substr(line, length(pre) + 1)
+                match(tail, /^[ \t]*/); pre = pre substr(tail, 1, RLENGTH); tail = substr(tail, RLENGTH + 1)
+                c = substr(tail, 1, 1)
+                if (c == "\"" || c == q1) {
+                  e = index(substr(tail, 2), c)
+                  if (e == 0) { print "unterminated quoted image at line " NR > "/dev/stderr"; bad = 1; exit 2 }
+                  val = substr(tail, 2, e - 1); post = substr(tail, e + 2)
+                } else {
+                  if (match(tail, /[ \t]+#/)) { val = substr(tail, 1, RSTART - 1); post = substr(tail, RSTART) }
+                  else                        { val = tail; post = "" }
+                  sub(/[ \t]+$/, "", val); c = ""
+                }
+                if (val == "" || val ~ /^[|>&*!]/) { print "image at line " NR " is not a plain scalar" > "/dev/stderr"; bad = 1; exit 2 }
+                hits++
+                if (mode == "get") { print val; next }
+                line = pre c image c post
+              }
+            }
+            if (mode == "set") print line
+          }
+          END {
+            if (bad) exit 2
+            if (hits == 0) { print "no .spec.template.spec.containers[0].image line found" > "/dev/stderr"; exit 3 }
+          }
+          AWK
+
+          for attempt in 1 2 3 4 5; do
+            git fetch -q --depth=1 origin main
+            git reset -q --hard FETCH_HEAD
+
+            target=""
+            for f in "apps/$SERVICE/overlays/$ENVIRONMENT/deployment-patch.yaml" \
+                     "apps/$SERVICE/overlays/$ENVIRONMENT/api-deployment-patch.yaml" \
+                     "apps/$SERVICE/$ENVIRONMENT/deployment-patch.yaml" \
+                     "apps/$SERVICE/$ENVIRONMENT/api-deployment-patch.yaml"; do
+              [ -f "$f" ] || continue
+              target="$f"; break
+            done
+            if [ -z "$target" ]; then
+              echo "::error::no deployment patch for $SERVICE/$ENVIRONMENT under apps/$SERVICE/{overlays/,}$ENVIRONMENT/"
+              exit 1
+            fi
+
+            if ! awk -v mode=set -v image="$IMAGE" -f "$prog" "$target" > "$RUNNER_TEMP/patched"; then
+              echo "::error::could not place the image in $target (reason above) — edit it by hand"
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/patched" > "$target"
+
+            # Fail closed: every image the file now carries is $IMAGE, the change is
+            # line-for-line, and nothing but image lines moved.
+            got="$(awk -v mode=get -f "$prog" "$target" | sort -u)"
+            if [ "$got" != "$IMAGE" ]; then
+              echo "::error::patch did not take effect in $target (reads back: ${got//$'\n'/ })"
+              exit 1
+            fi
+            read -r added deleted _ < <(git diff --numstat -- "$target"; echo "0 0 -")
+            stray="$(git diff -U0 -- "$target" | sed -e '/^+++ /d' -e '/^--- /d' -e '/^[-+]/!d' \
+                     | grep -cvE '^[-+][[:space:]]*(- )?image:[[:space:]]' || true)"
+            if [ "$added" != "$deleted" ] || [ "$stray" != "0" ]; then
+              echo "::error::patch changed more than the image line(s) in $target (+$added -$deleted, $stray other) — not committing"
+              exit 1
+            fi
+
+            if git diff --quiet; then
+              echo "\`$target\` already points at \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            git commit -qam "chore(${ENVIRONMENT}): ${SERVICE} → ${IMAGE##*:}"
+            if git push -q origin HEAD:refs/heads/main; then
+              echo "updated \`$target\` → \`$IMAGE\` (attempt $attempt)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::notice::gitops moved under us, re-applying (attempt $attempt)"
+            sleep $(( attempt * 3 + RANDOM % 5 ))
+          done
+          echo "::error::could not land the image bump after 5 attempts — gitops is unusually busy"
+          exit 1
+
+  # ───────────────────────────────────────────────────────────────────────────
+  notify:
+    name: 🔔 Notify
+    needs: [plan, image, gitops]
+    if: always() && needs.plan.outputs.environment != 'none' && needs.plan.outputs.action != 'skip'
+    runs-on: ${{ inputs.runner_label }}
+    steps:
+      - name: 🔔 Teams
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          STATUS: ${{ needs.gitops.result }}
+          SERVICE: ${{ inputs.service_name }}
+          ENVIRONMENT: ${{ needs.plan.outputs.environment }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+          ALLOW_ROLLBACK: ${{ inputs.allow_rollback }}
+          BREAK_GLASS: ${{ inputs.break_glass_reason }}
+        run: |
+          set -euo pipefail
+          [ -n "${TEAMS_WEBHOOK_URL:-}" ] || { echo "no webhook, skipping"; exit 0; }
+          if [ "$STATUS" = "success" ]; then color=2ea043; icon="✅ deployed"; else color=d1242f; icon="❌ failed"; fi
+
+          # A release that skipped a guard is the one people most need to hear about,
+          # so it travels with the card rather than staying in the run log.
+          note=""
+          if [ "${ALLOW_ROLLBACK:-false}" = "true" ]; then note="rollback"; fi
+          if [ -n "${BREAK_GLASS:-}" ]; then note="${note:+$note; }break glass: $BREAK_GLASS"; fi
+          extra=""
+          if [ -n "$note" ]; then
+            note="$(printf '%s' "$note" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+            extra="$(printf ',{"name":"Note","value":"%s"}' "$note")"
+          fi
+          payload=$(printf '{"@type":"MessageCard","@context":"http://schema.org/extensions","themeColor":"%s","summary":"%s %s","sections":[{"activityTitle":"%s — %s","facts":[{"name":"Service","value":"%s"},{"name":"Environment","value":"%s"},{"name":"Image","value":"%s"},{"name":"Actor","value":"%s"}%s]}],"potentialAction":[{"@type":"OpenUri","name":"View run","targets":[{"os":"default","uri":"%s"}]}]}' \
+            "$color" "$SERVICE" "$ENVIRONMENT" "$icon" "$SERVICE" "$SERVICE" "$ENVIRONMENT" "$IMAGE" \
+            "$GITHUB_ACTOR" "$extra" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+          curl -sS --connect-timeout 10 --max-time 20 \
+            -H 'Content-Type: application/json' -d "$payload" "$TEAMS_WEBHOOK_URL" \
+            || echo "::warning::Teams notification failed"
