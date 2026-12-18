@@ -7,4 +7,4 @@ spec:
     spec:
       containers:
         - name: app
-          image: ghcr.io/karanboob/demo-be-api:ff68a1e
+          image: ghcr.io/karanboob/demo-be-api:b9cc72b
